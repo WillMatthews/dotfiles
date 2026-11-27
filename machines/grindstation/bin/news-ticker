@@ -28,7 +28,13 @@ FEEDS = [
     ("BBC", "https://feeds.bbci.co.uk/news/rss.xml"),
     ("TECH", "https://feeds.bbci.co.uk/news/technology/rss.xml"),
     ("WORLD", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("DRUDGE", "https://feeds.feedburner.com/DrudgeReportFeed"),
 ]
+# BBC feeds mix in videos, iPlayer/Sounds episodes and app promos ("Download now").
+# Only real articles have /articles/ in the link; titles catch the rest.
+BBC_LINK_OK = re.compile(r"/articles/")
+JUNK_TITLE = re.compile(r"^(watch|listen|how to|quiz|in pictures|pictures|download|tech now|tech life)\b"
+                        r"|how to tell|in pictures:|^week in pictures", re.I)
 
 def rgb(h):
     h = h.lstrip("#"); return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
@@ -53,8 +59,11 @@ def fetch_headlines():
             req = urllib.request.Request(url, headers={"User-Agent": "news-ticker/1.0"})
             root = ET.fromstring(urllib.request.urlopen(req, timeout=8).read())
             for item in root.iter("item"):
-                t = (item.findtext("title") or "").strip()
-                if t: out.append((tag, html.unescape(t)))
+                t = html.unescape((item.findtext("title") or "").strip())
+                link = item.findtext("link") or ""
+                if not t or JUNK_TITLE.search(t): continue
+                if "bbc." in link and not BBC_LINK_OK.search(link): continue
+                out.append((tag, t))
         except Exception:
             pass
     seen, uniq = set(), []
@@ -201,7 +210,11 @@ class Feed:
     def playlist(self):
         """Interleave: market, a few headlines, a local story, repeat."""
         with self.lock:
-            heads = random.sample(self.headlines, min(10, len(self.headlines)))
+            by_tag = {}
+            for tag, t in self.headlines: by_tag.setdefault(tag, []).append((tag, t))
+            # even spread per source, then shuffled together
+            heads = [h for v in by_tag.values() for h in random.sample(v, min(4, len(v)))]
+            random.shuffle(heads)
             local = list(self.local)
             quotes = list(self.quotes)
         real = [("MARKETS", market_parts(quotes))] if quotes else []
@@ -211,9 +224,9 @@ class Feed:
         for i, (tag, t) in enumerate(heads):
             out.append((tag, [(t, FG, False)]))
             if i % 2 == 1 and stories: out.append(stories.pop())
-            if i == 4: out += grindex
+            if i == 6: out += grindex
         out += stories[:2]
-        if len(heads) < 5: out += grindex
+        if len(heads) < 7: out += grindex
         if not heads: out += [("BBC", [("FETCHING HEADLINES… THE WIRE IS WARMING UP", FG_DIM, False)])]
         return out
 
@@ -305,9 +318,9 @@ class Ticker(Gtk.Window):
             if sx > W or sx + w < badge_w - 10: continue
             y = (H - 2 - h) / 2
             if kind == "tag":
-                cr.set_source_rgb(*(RED if extra == "ERROR" else GREEN if extra == "MARKETS" else BG_ALT if extra in ("LOCAL", "GRINDEX") else ACCENT))
+                cr.set_source_rgb(*(RED if extra in ("ERROR", "DRUDGE") else GREEN if extra == "MARKETS" else BG_ALT if extra in ("LOCAL", "GRINDEX") else ACCENT))
                 rounded(cr, sx, 5, w, H - 12, 4); cr.fill()
-                cr.set_source_rgb(*(ACCENT if extra in ("LOCAL", "GRINDEX") else BG))
+                cr.set_source_rgb(*(ACCENT if extra in ("LOCAL", "GRINDEX") else (1, 1, 1) if extra == "DRUDGE" else BG))
             else:
                 cr.set_source_rgb(*extra)
             cr.move_to(sx, y); PangoCairo.show_layout(cr, lay)
