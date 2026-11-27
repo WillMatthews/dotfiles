@@ -257,5 +257,9 @@ bindsym $mod+r mode "resize"
 # exec_always re-launches waybar on `swaymsg reload`.
 exec_always "pkill -x waybar; waybar"
 
+# News ticker — cable-news crawl across the top of DP-7 (left monitor).
+# Script lives in machines/grindstation/bin/news-ticker. ^python3 anchor stops pkill matching shells.
+exec_always "pkill -f '^python3 .*/news-ticker'; exec ~/.local/bin/news-ticker --output DP-7"
+
 # Include drop-ins (per-host overrides, future tweaks)
 include /etc/sway/config.d/*

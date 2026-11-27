@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""news-ticker — a smooth-scrolling cable-news crawl pinned to the top of a monitor.
+
+Mixes real BBC headlines with tabloid "breaking news" about this machine and a
+fake stock market priced in live system stats. Aged Brass palette.
+
+  news-ticker                 # top of DP-7 (left monitor)
+  news-ticker --output DP-8   # elsewhere
+  pkill -f news-ticker        # stop
+
+Needs the GtkLayerShell typelib; grindstation has it unpacked (no sudo) in
+~/.local/share/gir — see the GI_TYPELIB_PATH line below.
+"""
+import os, sys, re, json, time, random, threading, subprocess, glob, html, argparse
+import urllib.request, xml.etree.ElementTree as ET
+
+os.environ["GI_TYPELIB_PATH"] = os.path.expanduser("~/.local/share/gir") + ":" + os.environ.get("GI_TYPELIB_PATH", "")
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, Gdk, GLib, GtkLayerShell, Pango, PangoCairo
+
+HEIGHT = 32
+SPEED = 90  # px / second
+FONT = "JetBrainsMono Nerd Font 11"
+FEEDS = [
+    ("BBC", "https://feeds.bbci.co.uk/news/rss.xml"),
+    ("TECH", "https://feeds.bbci.co.uk/news/technology/rss.xml"),
+    ("WORLD", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+]
+
+def rgb(h):
+    h = h.lstrip("#"); return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+BG, BG_ALT, FG, FG_DIM = rgb("2A211B"), rgb("3A2E25"), rgb("EFE3CE"), rgb("A89880")
+ACCENT, RED, GREEN = rgb("FFC332"), rgb("C8553D"), rgb("8FA672")
+
+# ---------------------------------------------------------------- content
+
+def sh(cmd):
+    try: return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception: return ""
+
+def read(path, default=""):
+    try: return open(path).read().strip()
+    except Exception: return default
+
+def fetch_headlines():
+    out = []
+    for tag, url in FEEDS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "news-ticker/1.0"})
+            root = ET.fromstring(urllib.request.urlopen(req, timeout=8).read())
+            for item in root.iter("item"):
+                t = (item.findtext("title") or "").strip()
+                if t: out.append((tag, html.unescape(t)))
+        except Exception:
+            pass
+    seen, uniq = set(), []
+    for tag, t in out:
+        if t not in seen: seen.add(t); uniq.append((tag, t))
+    return uniq
+
+_prev = {}
+def stock(sym, value, fmt="{:.1f}"):
+    """A ticker quote: value + arrow vs last sample."""
+    last = _prev.get(sym); _prev[sym] = value
+    if last is None or abs(value - last) < 1e-9: arrow, col = "▬", FG_DIM
+    elif value > last: arrow, col = "▲", GREEN
+    else: arrow, col = "▼", RED
+    pct = 0 if not last else (value - last) / last * 100
+    return [(f"${sym} ", ACCENT, True), (fmt.format(value) + " ", FG, False),
+            (f"{arrow}{abs(pct):.1f}%", col, True)]
+
+def cpu_pct():
+    def snap():
+        f = [int(x) for x in read("/proc/stat").splitlines()[0].split()[1:]]
+        return sum(f), f[3] + f[4]
+    t1, i1 = snap(); time.sleep(0.3); t2, i2 = snap()
+    return 100 * (1 - (i2 - i1) / max(1, t2 - t1))
+
+def machine_news():
+    items = []
+    mem = dict(l.split(":")[0:2] for l in read("/proc/meminfo").splitlines())
+    kb = lambda k: int(mem[k].split()[0])
+    used_gb = (kb("MemTotal") - kb("MemAvailable")) / 1e6
+    temps = [int(read(p, "0")) / 1000 for p in glob.glob("/sys/class/hwmon/hwmon*/temp1_input")]
+    cpu_t = max(temps) if temps else 0
+    bat = int(read("/sys/class/power_supply/BAT0/capacity", "0"))
+    charging = read("/sys/class/power_supply/AC0/online", "0") == "1"
+    up_h = float(read("/proc/uptime", "0 0").split()[0]) / 3600
+    procs = len([p for p in os.listdir("/proc") if p.isdigit()])
+    agents = int(sh("pgrep -c -x claude") or 0)
+    gpu = sh("nvidia-smi --query-gpu=temperature.gpu,utilization.gpu --format=csv,noheader,nounits")
+    load = float(read("/proc/loadavg", "0").split()[0])
+
+    # Market
+    items.append(("MARKETS", stock("CPU", cpu_pct(), "{:.0f}%") + [("   ", FG, False)]
+                  + stock("RAM", used_gb, "{:.1f}GB") + [("   ", FG, False)]
+                  + stock("TEMP", cpu_t, "{:.0f}°C") + [("   ", FG, False)]
+                  + stock("BAT", bat, "{:.0f}%") + [("   ", FG, False)]
+                  + stock("PROC", procs, "{:.0f}")))
+
+    # Tabloid
+    lines = []
+    if agents: lines.append(f"AI AGENT POPULATION ON GRINDSTATION HOLDS AT {agents}; LOCAL MAN 'NOT WORRIED'")
+    if cpu_t > 80: lines.append(f"HEATWAVE: CPU HITS {cpu_t:.0f}°C, FAN SEEN FLEEING THE SCENE")
+    elif cpu_t: lines.append(f"CPU TEMPERATURE A MILD {cpu_t:.0f}°C — EXPERTS CALL IT 'CHILL, HONESTLY'")
+    if bat < 20 and not charging: lines.append(f"BATTERY AT {bat}% — NATION URGED TO LOCATE CHARGER")
+    elif charging: lines.append(f"BATTERY RESTS COMFORTABLY AT {bat}%, PLUGGED IN, LIVING ITS BEST LIFE")
+    if up_h > 72: lines.append(f"UPTIME REACHES {up_h:.0f} HOURS; REBOOT 'SOMEDAY', CONFIRMS SPOKESPERSON")
+    else: lines.append(f"MACHINE AWAKE FOR {up_h:.1f} HOURS, DECLINES TO COMMENT ON SLEEP SCHEDULE")
+    lines.append(f"{procs} PROCESSES NOW LIVING ON THIS LAPTOP; HOUSING CRISIS FEARED")
+    lines.append(f"RAM USAGE AT {used_gb:.1f}GB — 'IT'S MOSTLY BROWSER TABS', SOURCES SAY")
+    if load > 8: lines.append(f"LOAD AVERAGE SURGES TO {load:.1f}; KERNEL SCHEDULER 'DOING ITS BEST'")
+    if gpu:
+        try:
+            gt, gu = [int(x) for x in gpu.split(",")]
+            lines.append(f"RTX 5090 AT {gu}% UTILISATION, {gt}°C — " +
+                         ("'FINALLY, SOME EXERCISE'" if gu > 50 else "SPENDS DAY STARING AT WALL"))
+        except ValueError: pass
+    commit = sh("for d in ~/coding/*/ ~/coding/*/*/; do git -C \"$d\" log -1 --format='%ct|%s|'\"$(basename $d)\" 2>/dev/null; done | sort -rn | head -1")
+    if commit.count("|") >= 2:
+        ts, msg, repo = commit.split("|", 2)
+        ago = (time.time() - int(ts)) / 60
+        when = f"{ago:.0f} MIN AGO" if ago < 120 else f"{ago/60:.0f} HOURS AGO"
+        lines.append(f"DEVELOPMENT: '{msg[:70]}' LANDS IN {repo.upper()} {when}")
+    lines += random.sample([
+        "STUDY FINDS 9 IN 10 BUGS 'WORKED ON MY MACHINE'",
+        "TABS VS SPACES CEASEFIRE COLLAPSES FOR 40TH CONSECUTIVE YEAR",
+        "LOCAL KEYBOARD GLOWS ORANGE; NEIGHBOURS REPORT 'COSY VIBES'",
+        "SWAY CONFIG RELOADED, NOTHING BROKE — SCIENTISTS BAFFLED",
+        "COFFEE SUPPLIES 'CRITICAL', SAYS THE ONLY PERSON WHO DRINKS IT",
+        "RUBBER DUCK PROMOTED TO SENIOR ENGINEER AFTER SOLVING THIRD BUG THIS WEEK",
+        "MAN WHO SAID 'QUICK FIX' FOUR HOURS AGO STILL AT DESK",
+        "NODE_MODULES FOLDER NOW VISIBLE FROM SPACE",
+        "'IT'S ALWAYS DNS', CONFIRMS IT, ONCE AGAIN, DNS",
+    ], 2)
+    for l in lines: items.append(("LOCAL", [(l, FG, False)]))
+    return items
+
+class Feed:
+    def __init__(self):
+        self.headlines, self.local, self.lock = [], [], threading.Lock()
+        self.last_news = 0
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            if time.time() - self.last_news > 600:
+                h = fetch_headlines()
+                if h:
+                    with self.lock: self.headlines = h
+                    self.last_news = time.time()
+            try: loc = machine_news()
+            except Exception as e: loc = [("ERROR", [(f"TICKER FAULT: {e}", RED, False)])]
+            with self.lock: self.local = loc
+            time.sleep(20)
+
+    def playlist(self):
+        """Interleave: market, a few headlines, a local story, repeat."""
+        with self.lock:
+            heads = random.sample(self.headlines, min(10, len(self.headlines)))
+            local = list(self.local)
+        market = [x for x in local if x[0] == "MARKETS"]
+        stories = [x for x in local if x[0] != "MARKETS"]; random.shuffle(stories)
+        out = list(market)
+        for i, (tag, t) in enumerate(heads):
+            out.append((tag, [(t, FG, False)]))
+            if i % 2 == 1 and stories: out.append(stories.pop())
+        out += stories[:2]
+        if not heads: out += [("BBC", [("FETCHING HEADLINES… THE WIRE IS WARMING UP", FG_DIM, False)])]
+        return out
+
+# ---------------------------------------------------------------- drawing
+
+class Ticker(Gtk.Window):
+    def __init__(self, output):
+        super().__init__()
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.TOP)
+        GtkLayerShell.set_namespace(self, "news-ticker")
+        for e in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(self, e, True)
+        GtkLayerShell.auto_exclusive_zone_enable(self)
+        mon = self.find_monitor(output)
+        if mon: GtkLayerShell.set_monitor(self, mon)
+        self.set_size_request(-1, HEIGHT)
+        self.feed = Feed()
+        self.area = Gtk.DrawingArea(); self.add(self.area)
+        self.area.connect("draw", self.draw)
+        self.segments, self.offset, self.total_w, self.t0 = [], 0.0, 0, None
+        self.font = Pango.FontDescription.from_string(FONT)
+        self.area.add_tick_callback(self.tick)
+        GLib.timeout_add(1500, self.first_fill)
+
+    def find_monitor(self, name):
+        try:
+            outs = json.loads(sh("swaymsg -t get_outputs -r"))
+            r = next(o["rect"] for o in outs if o["name"] == name)
+        except Exception:
+            return None
+        d = Gdk.Display.get_default()
+        for i in range(d.get_n_monitors()):
+            m = d.get_monitor(i); g = m.get_geometry()
+            if (g.x, g.y, g.width, g.height) == (r["x"], r["y"], r["width"], r["height"]): return m
+        return None
+
+    def first_fill(self):
+        if not self.segments: self.refill(0)
+        return False
+
+    def layout(self, cr, text, bold=False):
+        l = PangoCairo.create_layout(cr)
+        f = self.font.copy()
+        if bold: f.set_weight(Pango.Weight.BOLD)
+        l.set_font_description(f); l.set_text(text, -1)
+        return l
+
+    def refill(self, start_x):
+        """Append a new run of stories after start_x."""
+        self.pending_items = self.feed.playlist()
+        self.pending_start = start_x
+
+    def build(self, cr):
+        x, segs = self.pending_start, []
+        for tag, parts in self.pending_items:
+            lt = self.layout(cr, f" {tag} ", True); w = lt.get_pixel_size()[0]
+            segs.append(("tag", x, lt, tag)); x += w + 10
+            for text, col, bold in parts:
+                lp = self.layout(cr, text, bold); segs.append(("text", x, lp, col)); x += lp.get_pixel_size()[0]
+            ld = self.layout(cr, "   ◆   ", True); segs.append(("text", x, ld, ACCENT)); x += ld.get_pixel_size()[0]
+        self.pending_items = None
+        return segs, x
+
+    def tick(self, widget, clock):
+        now = clock.get_frame_time() / 1e6
+        if self.t0 is not None: self.offset += SPEED * (now - self.t0)
+        self.t0 = now
+        widget.queue_draw()
+        return True
+
+    def draw(self, widget, cr):
+        W, H = widget.get_allocated_width(), widget.get_allocated_height()
+        if getattr(self, "pending_items", None):
+            segs, end = self.build(cr)
+            self.segments += segs; self.total_w = end
+        # drop segments that scrolled off; top up when the tail is near the edge
+        badge_w = 148
+        self.segments = [s for s in self.segments if s[1] + s[2].get_pixel_size()[0] - self.offset > -50]
+        if self.total_w - self.offset < W + 200 and not getattr(self, "pending_items", None):
+            self.refill(max(self.total_w, self.offset + W))
+
+        cr.set_source_rgb(*BG); cr.paint()
+        cr.set_source_rgb(*ACCENT); cr.rectangle(0, H - 2, W, 2); cr.fill()
+
+        for kind, x, lay, extra in self.segments:
+            sx = badge_w + x - self.offset
+            w, h = lay.get_pixel_size()
+            if sx > W or sx + w < badge_w - 10: continue
+            y = (H - 2 - h) / 2
+            if kind == "tag":
+                cr.set_source_rgb(*(RED if extra in ("ERROR",) else BG_ALT if extra == "LOCAL" else ACCENT))
+                rounded(cr, sx, 5, w, H - 12, 4); cr.fill()
+                cr.set_source_rgb(*(ACCENT if extra == "LOCAL" else BG))
+            else:
+                cr.set_source_rgb(*extra)
+            cr.move_to(sx, y); PangoCairo.show_layout(cr, lay)
+
+        # fixed LIVE badge + fade
+        cr.set_source_rgb(*BG); cr.rectangle(0, 0, badge_w, H - 2); cr.fill()
+        for i in range(24):
+            cr.set_source_rgba(*BG, 1 - i / 24); cr.rectangle(badge_w + i, 0, 1, H - 2); cr.fill()
+        cr.set_source_rgb(*RED); rounded(cr, 8, 5, badge_w - 16, H - 12, 4); cr.fill()
+        pulse = 0.55 + 0.45 * abs(((time.time() * 1.2) % 2) - 1)
+        cr.set_source_rgba(1, 1, 1, pulse); cr.arc(24, H / 2 - 1, 4.5, 0, 6.2832); cr.fill()
+        lb = self.layout(cr, time.strftime("LIVE %H:%M"), True)
+        cr.set_source_rgb(1, 1, 1); cr.move_to(34, (H - 2 - lb.get_pixel_size()[1]) / 2); PangoCairo.show_layout(cr, lb)
+        return False
+
+def rounded(cr, x, y, w, h, r):
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5708, 0); cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+    cr.arc(x + r, y + h - r, r, 1.5708, 3.1416); cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+    cr.close_path()
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(); ap.add_argument("--output", default="DP-7")
+    a = ap.parse_args()
+    w = Ticker(a.output); w.connect("destroy", Gtk.main_quit); w.show_all()
+    Gtk.main()
