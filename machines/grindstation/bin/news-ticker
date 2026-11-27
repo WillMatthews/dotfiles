@@ -12,7 +12,7 @@ Needs the GtkLayerShell typelib; grindstation has it unpacked (no sudo) in
 ~/.local/share/gir — see the GI_TYPELIB_PATH line below.
 """
 import os, sys, re, json, time, random, threading, subprocess, glob, html, argparse
-import urllib.request, xml.etree.ElementTree as ET
+import urllib.request, urllib.parse, xml.etree.ElementTree as ET
 
 os.environ["GI_TYPELIB_PATH"] = os.path.expanduser("~/.local/share/gir") + ":" + os.environ.get("GI_TYPELIB_PATH", "")
 import gi
@@ -62,6 +62,37 @@ def fetch_headlines():
         if t not in seen: seen.add(t); uniq.append((tag, t))
     return uniq
 
+MARKETS = [  # (yahoo symbol, label, price format)
+    ("^FTSE", "FTSE 100", "{:,.1f}"), ("^GSPC", "S&P 500", "{:,.1f}"), ("^IXIC", "NASDAQ", "{:,.1f}"),
+    ("GBPUSD=X", "GBP/USD", "{:.4f}"), ("BTC-USD", "BTC", "${:,.0f}"), ("ETH-USD", "ETH", "${:,.0f}"),
+    ("GC=F", "GOLD", "${:,.1f}"), ("BZ=F", "BRENT", "${:.2f}"), ("NVDA", "NVDA", "${:.2f}"),
+]
+
+def fetch_markets():
+    """Real quotes from Yahoo's keyless batch endpoint: [(label, price_str, pct)]."""
+    syms = ",".join(urllib.parse.quote(s) for s, _, _ in MARKETS)
+    url = f"https://query1.finance.yahoo.com/v7/finance/spark?symbols={syms}&range=1d&interval=1d"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    data = json.loads(urllib.request.urlopen(req, timeout=8).read())
+    meta = {r["symbol"]: r["response"][0]["meta"] for r in data["spark"]["result"]}
+    out = []
+    for sym, label, fmt in MARKETS:
+        m = meta.get(sym, {})
+        price, pct = m.get("regularMarketPrice"), m.get("regularMarketChangePercent")
+        if price is None: continue
+        if pct is None and m.get("chartPreviousClose"):
+            pct = (price / m["chartPreviousClose"] - 1) * 100
+        out.append((label, fmt.format(price), pct or 0.0))
+    return out
+
+def market_parts(quotes):
+    parts = []
+    for i, (label, price, pct) in enumerate(quotes):
+        arrow, col = ("▲", GREEN) if pct > 0.005 else ("▼", RED) if pct < -0.005 else ("▬", FG_DIM)
+        if i: parts.append(("   ", FG, False))
+        parts += [(label + " ", ACCENT, True), (price + " ", FG, False), (f"{arrow}{abs(pct):.2f}%", col, True)]
+    return parts
+
 _prev = {}
 def stock(sym, value, fmt="{:.1f}"):
     """A ticker quote: value + arrow vs last sample."""
@@ -96,7 +127,7 @@ def machine_news():
     load = float(read("/proc/loadavg", "0").split()[0])
 
     # Market
-    items.append(("MARKETS", stock("CPU", cpu_pct(), "{:.0f}%") + [("   ", FG, False)]
+    items.append(("GRINDEX", stock("CPU", cpu_pct(), "{:.0f}%") + [("   ", FG, False)]
                   + stock("RAM", used_gb, "{:.1f}GB") + [("   ", FG, False)]
                   + stock("TEMP", cpu_t, "{:.0f}°C") + [("   ", FG, False)]
                   + stock("BAT", bat, "{:.0f}%") + [("   ", FG, False)]
@@ -144,6 +175,7 @@ class Feed:
     def __init__(self):
         self.headlines, self.local, self.lock = [], [], threading.Lock()
         self.last_news = 0
+        self.quotes, self.last_quotes = [], 0
         threading.Thread(target=self.loop, daemon=True).start()
 
     def loop(self):
@@ -153,6 +185,14 @@ class Feed:
                 if h:
                     with self.lock: self.headlines = h
                     self.last_news = time.time()
+            if time.time() - self.last_quotes > 300:
+                try:
+                    q = fetch_markets()
+                    if q:
+                        with self.lock: self.quotes = q
+                        self.last_quotes = time.time()
+                except Exception:
+                    pass
             try: loc = machine_news()
             except Exception as e: loc = [("ERROR", [(f"TICKER FAULT: {e}", RED, False)])]
             with self.lock: self.local = loc
@@ -163,13 +203,17 @@ class Feed:
         with self.lock:
             heads = random.sample(self.headlines, min(10, len(self.headlines)))
             local = list(self.local)
-        market = [x for x in local if x[0] == "MARKETS"]
-        stories = [x for x in local if x[0] != "MARKETS"]; random.shuffle(stories)
-        out = list(market)
+            quotes = list(self.quotes)
+        real = [("MARKETS", market_parts(quotes))] if quotes else []
+        grindex = [x for x in local if x[0] == "GRINDEX"]
+        stories = [x for x in local if x[0] != "GRINDEX"]; random.shuffle(stories)
+        out = list(real)
         for i, (tag, t) in enumerate(heads):
             out.append((tag, [(t, FG, False)]))
             if i % 2 == 1 and stories: out.append(stories.pop())
+            if i == 4: out += grindex
         out += stories[:2]
+        if len(heads) < 5: out += grindex
         if not heads: out += [("BBC", [("FETCHING HEADLINES… THE WIRE IS WARMING UP", FG_DIM, False)])]
         return out
 
@@ -261,9 +305,9 @@ class Ticker(Gtk.Window):
             if sx > W or sx + w < badge_w - 10: continue
             y = (H - 2 - h) / 2
             if kind == "tag":
-                cr.set_source_rgb(*(RED if extra in ("ERROR",) else BG_ALT if extra == "LOCAL" else ACCENT))
+                cr.set_source_rgb(*(RED if extra == "ERROR" else GREEN if extra == "MARKETS" else BG_ALT if extra in ("LOCAL", "GRINDEX") else ACCENT))
                 rounded(cr, sx, 5, w, H - 12, 4); cr.fill()
-                cr.set_source_rgb(*(ACCENT if extra == "LOCAL" else BG))
+                cr.set_source_rgb(*(ACCENT if extra in ("LOCAL", "GRINDEX") else BG))
             else:
                 cr.set_source_rgb(*extra)
             cr.move_to(sx, y); PangoCairo.show_layout(cr, lay)
