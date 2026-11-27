@@ -34,7 +34,7 @@ FEEDS = [
 # Only real articles have /articles/ in the link; titles catch the rest.
 BBC_LINK_OK = re.compile(r"/articles/")
 JUNK_TITLE = re.compile(r"^(watch|listen|how to|quiz|in pictures|pictures|download|tech now|tech life)\b"
-                        r"|how to tell|in pictures:|^week in pictures", re.I)
+                        r"|\bquiz(zes)?\b|how to tell|in pictures:|^week in pictures", re.I)
 
 def rgb(h):
     h = h.lstrip("#"); return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
