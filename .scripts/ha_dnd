@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Do-not-disturb toggle for Home Assistant.
+# Flips input_boolean.will_do_not_disturb; an HA automation turns the
+# "Outside Office" light red while it's on.
+#
+#   ha_dnd            print status (i3xrocks block; click = toggle)
+#   ha_dnd toggle     toggle and refresh the bar (for keybindings)
+
+HA_URL="${HA_URL:-https://home.matthews.phd}"
+ENTITY="input_boolean.will_do_not_disturb"
+TOKEN="${HA_API_KEY:-$(cat "$HOME/.config/ha/token" 2>/dev/null)}"
+SIGNAL=11
+SOUND_ON="$HOME/.local/share/sounds/nortel_low_high.mp3"
+SOUND_OFF="$HOME/.local/share/sounds/nortel_high_low.mp3"
+VOLUME=50
+
+api() {
+    curl -s -m 5 -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" "$@"
+}
+
+toggle() {
+    # Low-high when turning DND on, high-low when turning it off.
+    # Played detached so the bar doesn't wait for it.
+    local sound="$SOUND_ON"
+    [[ "$(api "$HA_URL/api/states/$ENTITY" | jq -r '.state' 2>/dev/null)" == "on" ]] && sound="$SOUND_OFF"
+    [[ -f "$sound" ]] && setsid -f mpv --no-video --really-quiet --volume=$VOLUME "$sound" >/dev/null 2>&1 </dev/null
+    api -X POST -d "{\"entity_id\":\"$ENTITY\"}" "$HA_URL/api/services/input_boolean/toggle" >/dev/null
+}
+
+if [[ "$1" == "toggle" ]]; then
+    toggle
+    pkill -RTMIN+$SIGNAL i3xrocks
+    exit 0
+fi
+
+# Left click on the bar block toggles.
+[[ "$BLOCK_BUTTON" == "1" ]] && toggle
+
+state=$(api "$HA_URL/api/states/$ENTITY" | jq -r '.state // "unavailable"' 2>/dev/null)
+
+# Nerd Font circle glyphs (U+F111 / U+F10C) live in the bar font, so they
+# share its baseline; plain ●/○ fall back to another font and sit off-centre.
+FONT=$(xrescat i3xrocks.value.font "monospace 12" 2>/dev/null)
+case "$state" in
+    on)  color='#ff5555'; icon=$'\uf111' ;;
+    off) color='#6c7680'; icon=$'\uf10c' ;;
+    *)   color='#e6b450'; icon='?' ;;
+esac
+echo "<span font_desc='$FONT' foreground='$color'><span size='11pt' rise='1200'>$icon</span> DND</span>"
